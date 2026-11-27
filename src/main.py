@@ -81,12 +81,19 @@ TAP_REPEAT_INTERVAL = 0.15  # seconds between repeats once repeating
 MOUSE_STEP = 15              # pixels per step -- raise this for faster turning
 MOUSE_INTERVAL = 0.02       # seconds between steps (0.02 = 50 steps/s)
 
+# --- AIM switch protection ---
+# The aim switch must read the SAME state for this long before right-click is
+# pressed or released. A single glitchy snapshot (or switch contact chatter)
+# can't flick right-click up and down: it goes down ONCE when you switch on,
+# stays held, and comes up ONCE when you switch off.
+AIM_STABLE_TIME = 0.05      # seconds
+
 # --- joystick: direction -> key ---
 JOY_KEYS = {
-    "JLEFT":  "a",
-    "JRIGHT": "d",
-    "JUP":    "w",
-    "JDOWN":  "s",
+    "JLEFT":  "w",
+    "JRIGHT": "s",
+    "JUP":    "d",
+    "JDOWN":  "a",
     "JSW":    "shift",   # pressing the stick in
 }
 JOY_REPEAT_DELAY = 0.4      # like a real keyboard: delay before repeating
@@ -162,6 +169,7 @@ ser = open_bluetooth()
 if ser is None:
     print("Couldn't establish a Bluetooth link. Check that the HC-05 is powered and paired, "
           "and that the Arduino sketch is running.")
+    input("Press Enter to close...")   # keeps the exe's window open so you can read this
     raise SystemExit
 ser.reset_input_buffer()
 ser.timeout = 0.005  # short reads keep the loop fast and the timers accurate
@@ -298,6 +306,13 @@ rx_buf = bytearray()
 cur_state = 0
 last_rx = time.monotonic()
 
+# AIM stabiliser: the value actually used only changes once the raw switch
+# reading has stayed the same for AIM_STABLE_TIME
+AIM_BIT = BITS["AIM"]
+aim_candidate = False
+aim_effective = False
+aim_since = 0.0
+
 try:
     while True:
         data = ser.read(ser.in_waiting or 1)
@@ -317,7 +332,16 @@ try:
         if now - last_rx > LINK_TIMEOUT:
             cur_state = 0          # link lost: release everything
 
-        apply_state(cur_state, now)
+        # AIM: only accept a change once it has been steady for AIM_STABLE_TIME
+        raw_aim = bool((cur_state >> AIM_BIT) & 1)
+        if raw_aim != aim_candidate:
+            aim_candidate = raw_aim
+            aim_since = now
+        if aim_candidate != aim_effective and now - aim_since >= AIM_STABLE_TIME:
+            aim_effective = aim_candidate
+        used_state = (cur_state & ~(1 << AIM_BIT)) | (int(aim_effective) << AIM_BIT)
+
+        apply_state(used_state, now)
         run_repeats(now)
 
         for k, t in list(pending_release.items()):

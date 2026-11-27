@@ -13,8 +13,8 @@
 // NOTE: set these to whatever pins your HC-05 is actually wired to.
 // HC-05 TX -> BT_RX_PIN
 // HC-05 RX <- BT_TX_PIN (through a voltage divider)
-const int BT_RX_PIN = A3;
-const int BT_TX_PIN = A2;
+const int BT_RX_PIN = A2;
+const int BT_TX_PIN = A3;
 const long BT_BAUD = 9600;       // HC-05 default data baud rate
 SoftwareSerial bt(BT_RX_PIN, BT_TX_PIN);
 
@@ -43,7 +43,9 @@ enum StateBit {
 uint16_t state = 0;
 
 // ---- Digital inputs (wired between pin and GND, INPUT_PULLUP) ----
-const unsigned long DEBOUNCE_MS = 25;  // input must be steady this long to count
+const unsigned long DEBOUNCE_MS = 25;       // input must be steady this long to count
+const unsigned long FAST_DEBOUNCE_MS = 15;    // SHOOT reacts a bit faster
+const unsigned long SWITCH_DEBOUNCE_MS = 40;  // AIM latching switch: contacts can bounce a while
 
 struct Input {
   uint8_t pin;
@@ -62,7 +64,7 @@ Input inputs[] = {
   {10, B_RIGHT,    false, false, 0},
   {11, B_DOWN,     false, false, 0},
   {12, B_LEFT,     false, false, 0},
-  {13, B_SHOOT,    false, false, 0},
+  {13, B_SHOOT,    false, false, 0},   // shoot: plain digital read on pin 13
   {3,  B_AIM,      false, false, 0},   // aim switch
   {8,  B_JSW,      false, false, 0},   // joystick push-switch
 };
@@ -100,7 +102,10 @@ void update_inputs() {
       in.lastChange = now;                         // changed: restart debounce
       in.lastReading = reading;
     }
-    if ((now - in.lastChange) >= DEBOUNCE_MS && reading != in.stable) {
+    unsigned long db = DEBOUNCE_MS;
+    if (in.bit == B_SHOOT) db = FAST_DEBOUNCE_MS;
+    else if (in.bit == B_AIM) db = SWITCH_DEBOUNCE_MS;
+    if ((now - in.lastChange) >= db && reading != in.stable) {
       in.stable = reading;
       setBit(in.bit, in.stable);
     }
@@ -122,7 +127,15 @@ void update_joystick() {
 const unsigned long HEARTBEAT_MS = 100;  // resend the snapshot at least this often
 unsigned long lastSend = 0;
 
+// Bluetooth can drop a packet. Whenever something changes, the snapshot is sent
+// again a couple of times a few ms later, so a quick press/release isn't lost.
+const unsigned long BURST_GAP_MS = 15;
+const int BURST_COUNT = 2;
+int burstLeft = 0;
+unsigned long nextBurst = 0;
+
 void sendState() {
+  // 4-bit checksum (must match the Python script)
   uint8_t chk = ((state >> 12) ^ (state >> 8) ^ (state >> 4) ^ state) & 0xF;
   char buf[10];
   snprintf(buf, sizeof(buf), "S%04X%X", state, chk);
@@ -149,7 +162,18 @@ void loop() {
   update_joystick();
 
   unsigned long now = millis();
-  if (state != prev || (now - lastSend) >= HEARTBEAT_MS) {
+  if (state != prev) {
+    // change: send immediately, then repeat a couple of times for reliability
+    burstLeft = BURST_COUNT;
+    nextBurst = now + BURST_GAP_MS;
+    lastSend = now;
+    sendState();
+  } else if (burstLeft > 0 && now >= nextBurst) {
+    burstLeft--;
+    nextBurst = now + BURST_GAP_MS;
+    lastSend = now;
+    sendState();
+  } else if ((now - lastSend) >= HEARTBEAT_MS) {
     lastSend = now;
     sendState();
   }
